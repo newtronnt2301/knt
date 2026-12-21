@@ -20,15 +20,10 @@
   }
   *{box-sizing:border-box}
   body{margin:0;font-family:var(--font);font-size:15px;line-height:1.55;color:var(--text);
-    background:
-      radial-gradient(120% 90% at 50% -10%, rgba(255,255,255,.07), transparent 60%),
-      radial-gradient(80% 60% at 80% 110%, rgba(0,0,0,.18), transparent 60%),
-      repeating-linear-gradient(115deg, rgba(255,255,255,.012) 0 3px, transparent 3px 7px),
-      linear-gradient(160deg, var(--board) 0%, var(--board-d) 100%);
-    background-attachment:fixed;min-height:100vh}
+    background:var(--knt-paper,#f5f7fa);min-height:100vh}
   header{background:rgba(15,30,22,.35);color:var(--chalk);padding:14px 18px;display:flex;align-items:center;
     gap:12px;flex-wrap:wrap;position:sticky;top:0;z-index:20;border-bottom:2px solid var(--chalk-line);
-    box-shadow:0 4px 18px rgba(0,0,0,.28);backdrop-filter:blur(4px)}
+    box-shadow:0 4px 18px rgba(0,0,0,.28)}
   header h1{font-family:var(--font-chalk);font-size:23px;margin:0;flex:1;min-width:170px;letter-spacing:.3px;
     text-shadow:0 1px 0 rgba(0,0,0,.25),0 0 8px rgba(244,241,230,.18)}
   #save{font-size:13px;color:var(--chalk-dim);white-space:nowrap}
@@ -138,14 +133,12 @@
   .ws-landing-overlay {
     position: fixed;
     inset: 0;
-    background: radial-gradient(120% 90% at 50% -10%, rgba(255,255,255,.05), transparent 60%),
-                linear-gradient(160deg, var(--board) 0%, var(--board-d) 100%);
+    background:#edf3f3;
     z-index: 1000;
     display: flex;
     align-items: center;
     justify-content: center;
     padding: 16px;
-    backdrop-filter: blur(8px);
   }
   .ws-landing-card {
     background: var(--card);
@@ -198,7 +191,7 @@
     font-weight: bold;
   }
 </style>
-<link rel="stylesheet" href="gradebook.css?v=3">
+<link rel="stylesheet" href="gradebook.css?v=phase1">
 <link rel="stylesheet" href="../assets/knt-ui.css?v=4c6ea4cef3">
 <style>
 #grid .s-late,#grid tbody tr:hover td.s-late{background:#fff1d6;color:#9a5800}#grid td.cell{user-select:none;-webkit-user-select:none;touch-action:manipulation}
@@ -272,6 +265,10 @@
   <!-- เลือก/สร้างห้องวิชา -->
   <div class="card">
     <h2>ห้องเรียน · รายวิชา</h2>
+    <div class="toolbar term-tools">
+      <label>ปีการศึกษา / ภาคเรียน<select id="termFilter"><option value="*">ทุกเทอม</option></select></label>
+      <button class="ghost" id="manageTerm">จัดการเทอม</button>
+    </div>
     <div class="sets" id="setBar"></div>
     <details class="grade-settings"><summary>จัดการห้อง · ตั้งค่า · สำรองข้อมูล</summary>
     <div class="toolbar" style="margin-top:12px;margin-bottom:0">
@@ -281,7 +278,9 @@
       
       <button id="btnCfg" class="ghost small">⚙️ ตั้งค่าคลาวด์</button>
       <button id="btnBackup" class="ghost small">⬇️ สำรองข้อมูล</button>
-      <button id="btnRestore" class="ghost small">⬆️ กู้คืน</button>
+      <button id="btnRestore" class="ghost small">นำเข้า JSON</button>
+      <button class="ghost small" id="btnRecovery">ประวัติสำรอง / กู้คืน</button>
+      <button class="ghost small" id="exportCsv">ส่งออก CSV ห้องนี้</button>
       <input type="file" id="restoreFile" accept="application/json" class="hide">
     </div>
     </details>
@@ -300,13 +299,42 @@
     <div class="card">
       <div class="toolbar">
         <span class="pill" id="curLabel">— ยังไม่ได้เลือกห้อง —</span>
-        <button class="ghost small" style="background:var(--green-l);color:var(--green-d);border-color:var(--green)" onclick="openScannerModal()">📷 สแกนส่งงาน/สอบ</button>
+        <button class="ghost small" id="scanWork" onclick="openScannerModal()">📷 สแกนส่งงาน/สอบ</button>
       </div>
-      <div style="font-size:13px;margin-bottom:10px;color:var(--muted)">
-        <b style="color:var(--green-d)">งานส่ง</b> : คลิกช่องสลับ <span class="cell s-send" style="padding:1px 7px;border-radius:5px">ส่ง</span> / <span class="cell s-miss" style="padding:1px 7px;border-radius:5px;border:1px solid #e0c4c0">ไม่ส่ง</span> · ดับเบิลคลิกช่องเพื่อเป็น <span class="cell s-late" style="padding:1px 7px;border-radius:5px">ส่งสาย</span> &nbsp;·&nbsp;
-        <b style="color:var(--exam)">ข้อสอบ</b> : กรอกคะแนนในช่อง
+      <p id="archiveNotice" role="status" hidden>ปิดเทอมแล้ว · อ่านอย่างเดียว เปิดคืนได้ที่ “จัดการเทอม”</p>
+      <div class="toolbar edit-tools">
+        <div id="viewBar" class="choices" role="group" aria-label="มุมมอง">
+          <button data-view="grid" aria-pressed="true">ตาราง</button>
+          <button data-view="work" aria-pressed="false">ตรวจรายชิ้นงาน</button>
+          <button data-view="person" aria-pressed="false">ดูรายคน</button>
+        </div>
+        <button class="ghost small" id="undoEdit" title="Ctrl+Z" disabled>↶ ย้อนกลับ</button>
+        <button class="ghost small" id="redoEdit" title="Ctrl+Y" disabled>↷ ทำซ้ำ</button>
+        <label class="pending-filter"><input type="checkbox" id="heatSwitch" checked> สีตามคะแนน</label>
       </div>
-      <div class="grade-filters"><label for="studentSearch">ค้นหานักเรียน<input id="studentSearch" type="search" placeholder="ชื่อ หรือเลขที่" autocomplete="off"></label><label for="workFilter">เลือกงาน / ข้อสอบ<select id="workFilter"><option value="">แสดงทุกงาน</option></select></label><label class="pending-filter"><input type="checkbox" id="onlyPending"> เฉพาะนักเรียนที่มีงานค้าง</label><button id="focusGrid" type="button" class="ghost small" aria-pressed="false">ขยายตาราง</button></div><p id="gridCount" class="hint" role="status"></p>
+      <div class="grade-filters"><label for="studentSearch">ค้นหานักเรียน<input id="studentSearch" type="search" placeholder="ชื่อ หรือเลขที่" autocomplete="off"></label><label for="workFilter">เลือกงาน / ข้อสอบ<select id="workFilter"><option value="">แสดงทุกงาน</option></select></label><input type="checkbox" id="onlyPending" hidden><button id="focusGrid" type="button" class="ghost small" aria-pressed="false">ขยายตาราง</button></div>
+      <div class="choices" id="riskBar" role="group" aria-label="กรองนักเรียน">
+          <button data-risk="all" aria-pressed="true">ทั้งหมด</button>
+          <button data-risk="pending" aria-pressed="false">ค้างส่ง</button>
+          <button data-risk="late" aria-pressed="false">ส่งสาย</button>
+          <button data-risk="revise" aria-pressed="false">ให้แก้ไข</button>
+          <button data-risk="risk" aria-pressed="false">เสี่ยง ≥3</button>
+      </div>
+      <div id="stampTools">
+        <strong>แตะลงสถานะ</strong> <span class="muted" id="stampHint">คลิกเพื่อสลับส่ง / ไม่ส่ง · ดับเบิลคลิกเพื่อส่งสาย</span>
+        <div class="choices" id="stampBar" role="group" aria-label="เลือกสถานะ">
+          <button data-stamp="toggle" aria-pressed="true">สลับปกติ</button>
+          <button data-stamp="sent" aria-pressed="false">ส่ง</button>
+          <button data-stamp="late" aria-pressed="false">ส่งสาย</button>
+          <button data-stamp="miss" aria-pressed="false">ไม่ส่ง</button>
+          <button data-stamp="pending" aria-pressed="false">รอตรวจ</button>
+          <button data-stamp="revise" aria-pressed="false">ให้แก้ไข</button>
+          <button data-stamp="leave" aria-pressed="false">ลา</button>
+          <button data-stamp="exempt" aria-pressed="false">ยกเว้น</button>
+        </div>
+      </div>
+      <p id="gridCount" class="hint" role="status"></p>
+      <section id="cards" hidden><p id="cardEmpty" class="muted">ไม่มีรายการที่ตรงกับตัวกรอง หรือยังไม่มีงาน</p><div id="cardList"></div></section>
       <div class="tbl-scroll"><table id="grid"><thead></thead><tbody></tbody><tfoot></tfoot></table></div>
     </div>
   </section>
@@ -321,6 +349,11 @@
         <div class="field"><label>ชนิด</label>
           <select id="newWorkType"><option value="ส่ง">งานส่ง (ติ๊ก)</option><option value="สอบ">ข้อสอบ (คะแนน)</option></select></div>
         <div class="field" id="maxWrap" style="max-width:120px"><label>คะแนนเต็ม</label><input id="newWorkMax" type="number" min="0" value="10"></div>
+        <div class="field"><label>หมวด<input id="newCategory" list="categories"></label>
+          <datalist id="categories"><option>เก็บคะแนน</option><option>กลางภาค</option><option>ปลายภาค</option><option>จิตพิสัย</option></datalist>
+        </div>
+        <div class="field"><label>น้ำหนัก %<input id="newWeight" type="number" min="0" max="100" step="any"></label></div>
+        <div class="field"><label>กำหนดส่ง<input id="newDue" type="date"></label></div>
         <div><button id="btnAddWork">➕ เพิ่ม</button></div>
       </div>
       <div class="hint">งานส่ง = ช่องติ๊กส่ง/ไม่ส่ง • ข้อสอบ = ช่องกรอกคะแนน (ใส่คะแนนเต็มไว้คำนวณค่าเฉลี่ย)</div>
@@ -430,6 +463,7 @@
     <div class="field"><label>ห้อง / ชั้น</label><input id="cRoom" list="roomOpts" placeholder="เช่น ม.6/1"><datalist id="roomOpts"></datalist></div>
     <div class="field"><label>รายวิชา</label><input id="cSubject" placeholder="เช่น คณิตศาสตร์ 5"></div>
   </div>
+  <label>ปีการศึกษา / ภาคเรียน (เว้นว่างได้)<input id="createTerm" placeholder="2569/1"></label>
   <div id="cRoomHint" class="hint" style="margin-top:8px"></div>
   <div class="row" style="margin-top:14px;justify-content:flex-end">
     <button class="ghost" id="cCancel">ยกเลิก</button><button id="cOk">สร้าง</button>
@@ -457,16 +491,57 @@
   </div>
 </div></dialog>
 
+<dialog id="termDlg" aria-labelledby="termHeading"><div class="dlg-body">
+  <h2 id="termHeading">จัดการเทอม</h2>
+  <p id="termSource"></p>
+  <button class="ghost" id="archiveTerm" data-term="archive">ปิดเทอม</button>
+  <hr>
+  <label>ปีการศึกษา / ภาคเรียนปลายทาง<input id="targetTerm" placeholder="2569/1"></label>
+  <p class="hint">คัดลอกรายชื่อและโครงสร้างงานพร้อมกำหนดส่งเดิม เริ่มคะแนนและสถานะใหม่ทั้งหมด</p>
+  <div class="row">
+    <button data-term="assign" id="assignTerm">ระบุเทอมให้ห้องเดิม</button>
+    <button data-term="clone">คัดลอกวิชา</button>
+    <button data-term="promote">คัดลอกและเลื่อนชั้น</button>
+  </div>
+  <p role="alert" class="err" id="termError"></p>
+  <form method="dialog"><button class="ghost">ปิด</button></form>
+</div></dialog>
+
+<dialog id="bulkDlg" aria-labelledby="bulkHeading"><div class="dlg-body">
+  <h2 id="bulkHeading">แก้ไขทั้งคอลัมน์</h2>
+  <p id="bulkName"></p>
+  <label>นักเรียน<select id="bulkScope"></select></label>
+  <label>ค่าที่ต้องการ<select id="bulkValue"></select></label>
+  <input id="bulkScore" type="number" step="any" min="0" required aria-label="คะแนน" hidden>
+  <p class="hint">แทนที่ค่าเดิมทุกช่องที่เลือก กดย้อนกลับได้ในครั้งเดียว</p>
+  <div class="row"><form method="dialog"><button class="ghost">ยกเลิก</button></form><button id="applyBulk">ยืนยัน</button></div>
+</div></dialog>
+
+<dialog id="recoveryDlg" aria-labelledby="recoveryHeading"><div class="dlg-body">
+  <h2 id="recoveryHeading">กู้คืนข้อมูลทุกห้อง</h2>
+  <label>เวลาที่สำรอง<select id="recoverySelect"></select></label>
+  <div id="recoveryPreview"></div>
+  <div class="row"><form method="dialog"><button class="ghost">ปิด</button></form><button id="applyRecovery">สำรองปัจจุบันแล้วกู้คืน</button></div>
+</div></dialog>
+
 <dialog id="scanDlg">
   <div class="dlg-body" style="max-height: 90vh; display: flex; flex-direction: column; overflow-y: auto; padding: 16px;">
     <h2 style="margin-top: 0; margin-bottom: 10px; display: flex; align-items: center; gap: 8px; font-family: var(--font-chalk);">📷 สแกนเนอร์ QR / Barcode</h2>
     
+    <label>เลือกงาน / ข้อสอบ<select id="scanner-work-select"></select></label>
+    <input type="hidden" id="scanner-action" value="sent">
+    <label id="scanner-score-wrap">คะแนนสอบ<input type="number" id="scanner-score-value" min="0" step="any" value="10"></label>
     <div id="scanner-submission-modes" role="group" aria-label="สถานะส่งงานเมื่อสแกน" style="flex-shrink:0;margin-bottom:12px;">
       <div style="font-size:13px;font-weight:700;margin-bottom:6px;">สแกนแล้วบันทึกเป็น:</div>
       <div class="scanner-mode-buttons">
         <button type="button" data-scan-mode="sent" aria-pressed="true" onclick="setScannerSubmissionMode('sent')">✓ ส่ง</button>
         <button type="button" data-scan-mode="late" aria-pressed="false" onclick="setScannerSubmissionMode('late')">◷ ส่งสาย</button>
         <button type="button" data-scan-mode="miss" aria-pressed="false" onclick="setScannerSubmissionMode('miss')">– ไม่ส่ง</button>
+        <button type="button" data-scan-mode="pending" aria-pressed="false" onclick="setScannerSubmissionMode('pending')">รอตรวจ</button>
+        <button type="button" data-scan-mode="revise" aria-pressed="false" onclick="setScannerSubmissionMode('revise')">ให้แก้ไข</button>
+        <button type="button" data-scan-mode="leave" aria-pressed="false" onclick="setScannerSubmissionMode('leave')">ลา</button>
+        <button type="button" data-scan-mode="exempt" aria-pressed="false" onclick="setScannerSubmissionMode('exempt')">ยกเว้น</button>
+        <button type="button" data-scan-mode="toggle" aria-pressed="false" onclick="setScannerSubmissionMode('toggle')">สลับปกติ</button>
       </div>
       <div id="scanner-mode-label" role="status" style="font-size:13px;font-weight:700;margin-top:6px;">โหมดปัจจุบัน: ส่ง</div>
     </div>
@@ -478,30 +553,6 @@
       <div style="position: absolute; inset: 20px; border: 2px dashed rgba(255, 255, 255, 0.7); border-radius: 8px; pointer-events: none; box-shadow: 0 0 0 9999px rgba(0, 0, 0, 0.45);"></div>
     </div>
     
-    <!-- เลือกชิ้นงาน -->
-    <div style="margin-bottom: 10px;">
-      <label style="margin-bottom: 2px; font-weight: bold;">เลือกงาน / ข้อสอบ:</label>
-      <select id="scanner-work-select" style="padding: 6px; border-radius: 8px; font-family: inherit; font-size: 14px;"></select>
-    </div>
-
-    <!-- ตั้งค่าสถานะ/คะแนนเมื่อสแกนได้ -->
-    <div style="margin-bottom: 10px; display: flex; align-items: center; gap: 10px;">
-      <div style="flex: 1;">
-        <label style="margin-bottom: 2px; font-weight: bold;">การกระทำ:</label>
-        <select id="scanner-action" style="padding: 6px; border-radius: 8px; font-family: inherit; font-size: 14px;" onchange="toggleScannerScoreInput()">
-          <option value="toggle">สลับ ส่ง/ไม่ส่ง</option>
-          <option value="sent" selected>เช็คเป็น ส่ง (✓)</option>
-          <option value="late">เช็คเป็น ส่งสาย (◷)</option>
-          <option value="miss">เช็คเป็น ไม่ส่ง (–)</option>
-          <option value="score">กรอกคะแนนสอบ</option>
-        </select>
-      </div>
-      <div id="scanner-score-wrap" style="width: 110px; display: none;">
-        <label id="scanner-score-label" style="margin-bottom: 2px; font-weight: bold;">คะแนน:</label>
-        <input type="number" id="scanner-score-value" min="0" value="10" style="padding: 5px; border-radius: 8px; text-align: center;">
-      </div>
-    </div>
-
     <!-- เลือกกล้อง -->
     <div style="margin-bottom: 10px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12.5px;">
       <label style="margin: 0; color: var(--muted); flex-shrink: 0;">กล้อง:</label>
@@ -526,6 +577,6 @@
 </dialog>
 
 <script src="../js/network.js?v=1" defer></script>
-<script src="gradebook.js?v=20261109-scanner2" defer></script>
+<script src="gradebook.js?v=phase1" defer></script>
 </body>
 </html>

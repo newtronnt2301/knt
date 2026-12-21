@@ -105,6 +105,7 @@ function setStatus(txt,cls){
  el.style.color=(cls==='ok')?'var(--chalk)':'';
 }
 function updateLockUI(){
+  updateControls();
   var b=document.getElementById('lockBtn'); if(!b)return;
   if(unlocked){ b.textContent='🔓 แก้ไข/บันทึกได้'; b.style.borderColor='var(--chalk)'; b.style.color='var(--chalk)'; b.title='แตะเพื่อล็อกกลับเป็นดูอย่างเดียว'; }
   else { b.textContent='🔒 บันทึกถูกล็อก'; b.style.borderColor='#fff'; b.style.color='var(--green-d)'; b.title='แตะเพื่อใส่รหัสปลดล็อกการบันทึก'; }
@@ -237,7 +238,11 @@ function afterDataReady(){
   var keys=Object.keys(DB.sets);
   if(curKey&&DB.sets[curKey]) openSet(curKey);
   else if(keys.length){var remembered=localStorage.getItem('hwLastSet_'+activeWorkspace);openSet(DB.sets[remembered]?remembered:keys[0]);}
-  else {curKey=null;cur=null;renderGrid();updateGradeMetrics();}
+  else {
+    curKey=null;cur=null;resetHistory();updateWorkFilter();renderGrid();updateGradeMetrics();
+    byId('curLabel').textContent='— ยังไม่ได้เลือกห้อง —';
+    renderWorks();renderStudents();renderAll();renderSummary();updateControls();
+  }
 }
 
 /* ===== ปลดล็อก/ล็อกการบันทึก ===== */
@@ -253,46 +258,265 @@ function promptUnlock(){
   setTimeout(function(){document.getElementById('pwInput').focus();},60);
 }
 function uid(p){return p+Math.random().toString(36).slice(2,8);}
-function escapeHtml(s){return String(s||'').replace(/[&<>"]/g,function(c){
+function escapeHtml(s){return String(s??'').replace(/[&<>"]/g,function(c){
   return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c];});}
 
 /* ===== ค่าในเซลล์ ===== */
 function val(sid,wid){ return cur.data[sid] ? cur.data[sid][wid] : undefined; }
-function setVal(sid,wid,v){ if(!cur.data[sid])cur.data[sid]={}; cur.data[sid][wid]=v; }
-// Keep existing boolean values; 'late' is a submitted assignment received late.
+var stampMode='toggle', undoSteps=[], redoSteps=[];
+var statusOptions=[
+  ['sent',true,'ส่ง','s-send'],['late','late','ส่งสาย','s-late'],['miss',false,'ไม่ส่ง','s-miss'],
+  ['pending','pending','รอตรวจ','s-pending'],['revise','revise','ให้แก้ไข','s-revise'],
+  ['leave','leave','ลา','s-leave'],['exempt','exempt','ยกเว้น','s-exempt']
+];
 function submissionReceived(value){return value===true||value==='late';}
 function isSent(sid,wid){return submissionReceived(val(sid,wid));}
 function isLate(sid,wid){return val(sid,wid)==='late';}
-function submissionLabel(value){return value==='late'?'ส่งสาย':value===true?'ส่ง':'ไม่ส่ง';}
-function submissionClass(value){return value==='late'?'s-late':value===true?'s-send':'s-miss';}
-function scannedSubmission(action,current){return action==='late'?'late':action==='miss'?false:action==='toggle'?!submissionReceived(current):true;}
+function needsFollowUp(value){return !submissionReceived(value)&&value!=='leave'&&value!=='exempt';}
+function submissionStatus(value){return statusOptions.find(o=>o[1]===value)||statusOptions[2];}
+function submissionLabel(value){return submissionStatus(value)[2];}
+function submissionClass(value){return submissionStatus(value)[3];}
+function scannedSubmission(action,current){
+  if(action==='toggle')return !submissionReceived(current);
+  return statusOptions.find(o=>o[0]===action)?.[1];
+}
 function pendingCount(sid){
-  var n=0; cur.works.forEach(function(w){ if(w.type==='ส่ง' && !isSent(sid,w.id)) n++; });
-  return n;
+  return cur.works.filter(w=>w.type==='ส่ง'&&needsFollowUp(val(sid,w.id))).length;
+}
+function canEdit(){
+  if(!cur||cur.archived===true)return false;
+  if(!unlocked){promptUnlock();return false;}
+  return true;
+}
+function resetHistory(){undoSteps=[];redoSteps=[];}
+function writeValue(sid,wid,value){
+  if(value===undefined){if(cur.data[sid])delete cur.data[sid][wid];return;}
+  if(!cur.data[sid])cur.data[sid]={};
+  cur.data[sid][wid]=value;
+}
+// Keep a column edit atomic and never replay it over another teacher's change.
+function changeColumn(ids,wid,value){
+  if(!canEdit())return false;
+  var work=cur.works.find(w=>String(w.id)===String(wid));
+  if(!work)return false;
+  if(value!==undefined && (work.type==='สอบ'
+    ? value!==''&&(!Number.isFinite(value)||value<0||(work.max>0&&value>work.max))
+    : !statusOptions.some(o=>o[1]===value)))return false;
+  var wanted=new Set(ids.map(String));
+  var changes=cur.students.filter(s=>wanted.has(String(s.id))&&val(s.id,wid)!==value)
+    .map(s=>({sid:s.id,before:val(s.id,wid)}));
+  if(!changes.length)return false;
+  changes.forEach(c=>writeValue(c.sid,wid,value));
+  undoSteps.push({wid,value,changes});
+  if(undoSteps.length>50)undoSteps.shift();
+  redoSteps=[];
+  return true;
+}
+function setVal(sid,wid,value){return changeColumn([sid],wid,value);}
+function replayEdit(redo){
+  var from=redo?redoSteps:undoSteps,to=redo?undoSteps:redoSteps,step=from.at(-1);
+  if(!step||!canEdit())return false;
+  if(!cur.works.some(w=>String(w.id)===String(step.wid))||step.changes.some(c=>
+    !cur.students.some(s=>s.id===c.sid)||val(c.sid,step.wid)!==(redo?c.before:step.value)))return false;
+  step.changes.forEach(c=>writeValue(c.sid,step.wid,redo?step.value:c.before));
+  to.push(from.pop());
+  return true;
 }
 
 /* ===== แถบห้อง/วิชา ===== */
+/* ===== ภาคเรียนและการสำรองข้อมูล ===== */
+function byId(id){return document.getElementById(id);}
+function termOf(s){return s.termKey||(s.academicYear&&s.semester?s.academicYear+'/'+s.semester:'');}
+function termFields(key){
+  if(!/^\d{4}\/[12]$/.test(key))throw Error('กรอกปีการศึกษาและภาคเรียน เช่น 2569/1');
+  var [academicYear,semester]=key.split('/');
+  return {academicYear,semester,termKey:key,archived:false};
+}
+function termKeys(){return Object.keys(DB.sets).filter(k=>byId('termFilter').value==='*'||termOf(DB.sets[k])===byId('termFilter').value);}
+function roomCode(room){return room.replace(/\s/g,'').replace(/^ม\.?/,'');}
+function checkTarget(sets,room,subject,key,except){
+  for(var [id,s] of Object.entries(sets)){
+    if(id===except||termOf(s)!==key)continue;
+    if(key&&s.archived===true)throw Error('เทอมปลายทางปิดอยู่ กรุณาเปิดคืนก่อน');
+    if(roomCode(s.room)===roomCode(room)&&s.subject.trim()===subject.trim())throw Error('มีห้องและรายวิชานี้ในเทอมปลายทางแล้ว');
+  }
+}
+function promoteRoom(room){
+  var match=roomCode(room).match(/^([1245])\/(\d+)$/);
+  if(!match)throw Error('เลื่อนได้เฉพาะ ม.1, ม.2, ม.4 และ ม.5 เช่น ม.4/1 • พัก ม.3 และ ม.6 ไว้ก่อน');
+  return 'ม.'+(Number(match[1])+1)+'/'+match[2];
+}
+function cloneCourse(sets,source,key,promote){
+  if(termOf(source)===key)throw Error('กรุณาเลือกเทอมใหม่');
+  var room=promote?promoteRoom(source.room):source.room;
+  checkTarget(sets,room,source.subject,key);
+  return {...termFields(key),room,subject:source.subject,data:{},
+    students:cloneData(source.students),works:cloneData(source.works)};
+}
+function insertCourse(course){
+  var k=[course.room,course.subject,termOf(course)].filter(Boolean).join('|');
+  if(Object.hasOwn(DB.sets,k))k=uid('set');
+  if(Object.hasOwn(DB.sets,k))throw Error('รหัสห้องซ้ำ');
+  DB.sets[k]=course;
+  save();openSet(k);
+}
+function changeTerm(){
+  var key=byId('targetTerm').value.trim(),action=this.dataset.term;
+  if(!cur||!unlocked||byId('termDlg').dataset.source!==curKey)return;
+  try{
+    if(action==='archive'){
+      var group=termOf(cur)?Object.values(DB.sets).filter(s=>termOf(s)===termOf(cur)):[cur];
+      var close=cur.archived!==true;
+      if(!confirm((close?'ปิดให้อ่านอย่างเดียว':'เปิดให้แก้ไข')+' • '+group.length+' ห้อง/วิชา ใน '+(termOf(cur)||cur.room+' · '+cur.subject)+'?'))return;
+      group.forEach(s=>s.archived=close);
+    }else if(action==='assign'){
+      if(!canEdit()||termOf(cur))return;
+      checkTarget(DB.sets,cur.room,cur.subject,key,curKey);
+      Object.assign(cur,termFields(key));
+    }else{
+      var copy=cloneCourse(DB.sets,cur,key,action==='promote');
+      if(!confirm('สร้าง '+copy.room+' · '+copy.subject+' ใน '+key+' โดยไม่คัดลอกคะแนนและสถานะ?'))return;
+      insertCourse(copy);byId('termDlg').close();return;
+    }
+    resetHistory();save();openSet(curKey);byId('termDlg').close();
+  }catch(error){byId('termError').textContent=error.message;}
+}
+byId('termFilter').onchange=function(){
+  var keys=termKeys();
+  if(keys.length)openSet(keys.includes(curKey)?curKey:keys[0]);
+};
+byId('manageTerm').onclick=function(){
+  if(!cur)return;
+  if(!unlocked)return promptUnlock();
+  byId('termDlg').dataset.source=curKey;
+  byId('termSource').textContent=cur.room+' · '+cur.subject+' • '+(termOf(cur)||'ยังไม่ระบุเทอม');
+  byId('archiveTerm').textContent=(cur.archived?'เปิดคืน':'ปิดให้อ่านอย่างเดียว')+(termOf(cur)?' ทั้งเทอม':' เฉพาะห้องนี้');
+  byId('assignTerm').hidden=!!termOf(cur)||cur.archived===true;
+  byId('targetTerm').value=byId('termError').textContent='';
+  byId('termDlg').showModal();
+};
+document.querySelectorAll('[data-term]').forEach(button=>button.onclick=changeTerm);
+
+function csvField(value){
+  var str=String(value??'');
+  if(/^[\s\uFEFF]*[=+\-@]|^[\t\r]/.test(str))str="'"+str;
+  return '"'+str.replace(/"/g,'""')+'"';
+}
+function courseCsv(set){
+  var rows=[['เลขที่','ชื่อ',...set.works.map(w=>w.name),'ค้างส่ง']];
+  for(var s of set.students){
+    var pending=0;
+    var scores=set.works.map(w=>{
+      var v=set.data[s.id]?.[w.id];
+      if(w.type==='สอบ')return v;
+      if(needsFollowUp(v))pending++;
+      return submissionLabel(v);
+    });
+    rows.push([s.no,s.name,...scores,pending]);
+  }
+  return '\uFEFF'+rows.map(row=>row.map(csvField).join(',')).join('\r\n');
+}
+byId('exportCsv').onclick=function(){
+  if(!cur)return;
+  var link=document.createElement('a');
+  link.href=URL.createObjectURL(new Blob([courseCsv(cur)],{type:'text/csv;charset=utf-8'}));
+  link.download=cur.room+'_'+cur.subject+'.csv';link.click();
+  setTimeout(()=>URL.revokeObjectURL(link.href),1000);
+};
+function validBackup(db){
+  function record(obj){return obj&&typeof obj==='object'&&!Array.isArray(obj);}
+  function validKey(id){return (typeof id==='string'||Number.isFinite(id))&&String(id)!==''&&id!=='prototype'&&!(id in Object.prototype);}
+  function validList(list){return Array.isArray(list)&&list.every(x=>x&&validKey(x.id))&&new Set(list.map(x=>String(x.id))).size===list.length;}
+  return record(db)&&record(db.sets)&&Object.entries(db.sets).every(([key,s])=>
+    validKey(key)&&record(s)&&typeof s.room==='string'&&typeof s.subject==='string'&&
+    validList(s.students)&&validList(s.works)&&record(s.data)&&
+    Object.entries(s.data).every(([id,row])=>validKey(id)&&record(row)&&Object.keys(row).every(validKey)));
+}
+function protectsArchives(current,next){
+  return Object.entries(current.sets).every(([id,s])=>s.archived!==true||sameData(s,next.sets[id]));
+}
+function backupSummary(db){
+  var sets=Object.values(db.sets);
+  return sets.length+' ห้อง/วิชา · '+sets.reduce((n,s)=>n+s.works.length,0)+' งาน · '+sets.reduce((n,s)=>n+s.students.length,0)+' คน';
+}
+var recoveryItems=[];
+function previewRecovery(){
+  var item=recoveryItems[byId('recoverySelect').value],box=byId('recoveryPreview');
+  box.replaceChildren();byId('applyRecovery').disabled=true;
+  if(!item||!validBackup(item.data)){box.textContent='ไม่มีข้อมูลสำรองที่เปิดได้';return;}
+  box.textContent=backupSummary(item.data);
+  for(var s of Object.values(item.data.sets)){
+    var p=document.createElement('p');
+    p.textContent=[termOf(s),s.room,s.subject,s.students.length+' คน',s.works.length+' งาน',s.archived?'ปิดเทอม':''].filter(Boolean).join(' · ');
+    box.append(p);
+  }
+  if(!protectsArchives(DB,item.data)){box.append('เปิดเทอมที่ปิดไว้ก่อนกู้คืนข้อมูลทับ');return;}
+  byId('applyRecovery').disabled=!unlocked||cur?.archived===true;
+}
+function showRecovery(items){
+  recoveryItems=items;
+  byId('recoverySelect').replaceChildren(...items.map((item,i)=>new Option(item.at?new Date(item.at).toLocaleString('th-TH'):'ไฟล์ JSON',i)));
+  previewRecovery();byId('recoveryDlg').showModal();
+}
+byId('btnRecovery').onclick=function(){
+  try{showRecovery(JSON.parse(localStorage.getItem('hwRecovery_'+activeWorkspace))||[]);}
+  catch{alert('อ่านข้อมูลสำรองไม่ได้');}
+};
+byId('applyRecovery').onclick=function(){
+  var next=recoveryItems[byId('recoverySelect').value]?.data;
+  if(!unlocked||cur?.archived===true||!validBackup(next)||!protectsArchives(DB,next))return previewRecovery();
+  if(cloudBusy||readBusy)return alert('กำลังซิงก์ กรุณาลองอีกครั้ง');
+  if(!confirm('แทนที่ข้อมูลทุกห้องของครูคนนี้ด้วยชุดที่เลือก? ระบบจะสำรองข้อมูลปัจจุบันก่อน'))return;
+  if(!persistDraft()||!backupBeforeReplace(activeWorkspace,next))return;
+  var previous=DB;
+  DB=cloneData(next);
+  if(!persistDraft()){
+    DB=previous;persistDraft();alert('พื้นที่ไม่พอ ยกเลิกการกู้คืน');return;
+  }
+  resetHistory();curKey=null;cur=null;save();afterDataReady();byId('recoveryDlg').close();
+};
+byId('recoverySelect').onchange=previewRecovery;
+byId('restoreFile').onchange=async function(){
+  var file=this.files[0],ws=activeWorkspace;this.value='';
+  if(!file||!unlocked||cur?.archived===true)return;
+  try{
+    var data=JSON.parse(await file.text());
+    if(ws!==activeWorkspace||!validBackup(data))throw Error();
+    showRecovery([{data}]);
+  }catch{alert('ไฟล์ไม่ถูกต้อง');}
+};
+
 function renderSetBar(){
   var bar=document.getElementById('setBar'); bar.innerHTML='';
-  var keys=Object.keys(DB.sets);
+  var filter=byId('termFilter'),chosen=filter.value|| (filter.selectedIndex<0?'*':'');
+  var terms=[...new Set(Object.values(DB.sets).map(termOf))].sort().reverse();
+  filter.replaceChildren(new Option('ทุกเทอม','*'),...terms.map(t=>new Option(t||'ยังไม่ระบุเทอม',t)));
+  filter.value=terms.includes(chosen)&&(!cur||termOf(cur)===chosen)?chosen:'*';
+  var keys=termKeys();
   if(!keys.length){ bar.innerHTML='<span class="muted">ยังไม่มีห้อง — กด “สร้างห้อง/วิชา” เพื่อเริ่ม</span>'; return; }
   keys.forEach(function(k){
     var s=DB.sets[k];
-    var c=document.createElement('div'); c.className='chip'+(k===curKey?' active':'');
-    c.innerHTML='📚 '+escapeHtml(s.room)+' · '+escapeHtml(s.subject)+' <small>('+s.students.length+' คน)</small>';
+    var c=document.createElement('button'); c.className='chip'+(k===curKey?' active':'');
+    c.innerHTML='📚 '+escapeHtml(s.room)+' · '+escapeHtml(s.subject)+' <small>('+s.students.length+' คน) '+escapeHtml(termOf(s))+(s.archived?' · ปิดเทอม':'')+'</small>';
     c.onclick=function(){ openSet(k); };
     bar.appendChild(c);
   });
 }
 function openSet(k){
+  if(curKey!==k){resetHistory();stampMode='toggle';selectMode('stampBar','stamp',stampMode);byId('stampBar').firstElementChild.click();}
+  if(byId('termFilter').value!=='*'&&termOf(DB.sets[k])!==byId('termFilter').value)byId('termFilter').value='*';
   curKey=k; cur=DB.sets[k];
   if(!cur.works)cur.works=[]; if(!cur.students)cur.students=[]; if(!cur.data)cur.data={};
   document.getElementById('curLabel').textContent=cur.room+' · '+cur.subject+' ('+cur.students.length+' คน, '+cur.works.length+' งาน)';
   try{localStorage.setItem('hwLastSet_'+activeWorkspace,k);}catch(e){}
   renderSetBar(); updateGradeMetrics(); updateWorkFilter(); renderGrid();
-  if(!document.getElementById('tab-manage').classList.contains('hide')){renderWorks();renderStudents();}
+  if(!byId('tab-manage').classList.contains('hide')){renderWorks();renderStudents();}
+  if(!byId('tab-summary').classList.contains('hide'))renderSummary();
+  if(!byId('tab-all').classList.contains('hide'))renderAll();
+  updateControls();
 }
 function updateLabel(){
+  updateWorkFilter();renderGrid();updateGradeMetrics();
   if(cur)document.getElementById('curLabel').textContent=cur.room+' · '+cur.subject+' ('+cur.students.length+' คน, '+cur.works.length+' งาน)';
   renderSetBar();
 }
@@ -305,11 +529,13 @@ function existingRooms(){
 }
 // ดึงรายชื่อ: ใช้ของครูที่เคยกรอกก่อน ถ้าไม่มีค่อยใช้ทะเบียนกลางจากไฟล์
 function roomRoster(room){
+  var key=byId('createTerm').value.trim();
   var best=null;
   Object.keys(DB.sets).forEach(function(k){
-    var s=DB.sets[k]; if(s.room===room && s.students.length && (!best||s.students.length>best.students.length)) best=s;
+    var s=DB.sets[k]; if(termOf(s)===key && s.room===room && s.students.length && (!best||s.students.length>best.students.length)) best=s;
   });
   if(best) return best.students.map(function(s){return {id:uid('s'),no:s.no,name:s.name};});
+  if(key)return [];
   if(ROSTER[room]) return ROSTER[room].map(function(s){return {id:uid('s'),no:s.no,name:s.name};});
   return [];
 }
@@ -324,7 +550,10 @@ function updateRoomHint(){
 }
 cRoomEl.addEventListener('input',updateRoomHint);
 document.getElementById('btnCreate').onclick=async function(){
+  if(!unlocked)return promptUnlock();
   await ensureWorkRoster();
+  byId('createTerm').value=byId('termFilter').value==='*'?'':byId('termFilter').value;
+  byId('createTerm').oninput=updateRoomHint;
   cRoomEl.value=''; document.getElementById('cSubject').value=''; cRoomHint.innerHTML='';
   document.getElementById('roomOpts').innerHTML=existingRooms().map(function(r){return '<option value="'+escapeHtml(r)+'">';}).join('');
   createDlg.showModal();
@@ -334,36 +563,39 @@ document.getElementById('cOk').onclick=function(){
   var room=cRoomEl.value.trim();
   var subject=document.getElementById('cSubject').value.trim();
   if(!room||!subject){alert('กรอกห้องและรายวิชา');return;}
-  var k=room+'|'+subject;
-  if(DB.sets[k]){alert('มีห้อง/วิชานี้อยู่แล้ว');}
-  else { DB.sets[k]={room:room,subject:subject,works:[],students:roomRoster(room),data:{}}; save(); }
-  createDlg.close(); openSet(k);
+  if(!unlocked)return;
+  try{
+    var key=byId('createTerm').value.trim();
+    checkTarget(DB.sets,room,subject,key);
+    insertCourse({room,subject,works:[],students:roomRoster(room),data:{},...(key?termFields(key):{})});
+    createDlg.close();
+  }catch(error){alert(error.message);}
 };
 document.getElementById('btnDeleteSet').onclick=function(){
   if(!curKey){alert('ยังไม่ได้เปิดห้อง');return;}
+  if(!canEdit())return;
   if(!confirm('ลบ "'+cur.room+' · '+cur.subject+'" ทั้งหมด?'))return;
   delete DB.sets[curKey]; curKey=null; cur=null; save();
-  document.querySelector('#grid thead').innerHTML=''; document.querySelector('#grid tbody').innerHTML='';
-  document.getElementById('curLabel').textContent='— ยังไม่ได้เลือกห้อง —';
-  renderSetBar(); renderWorks(); renderStudents();
+  afterDataReady();
 };
 
 /* ===== ตารางงาน ===== */
 function renderGrid(){
+  renderCards();
   var thead=document.querySelector('#grid thead'), tbody=document.querySelector('#grid tbody'),
       tfoot=document.querySelector('#grid tfoot');
-  if(!cur){thead.innerHTML='';tbody.innerHTML='';tfoot.innerHTML='';return;}
+  if(!cur){thead.innerHTML='';tbody.innerHTML='';tfoot.innerHTML='';filterStudentRows();return;}
   if(!cur.works.length||!cur.students.length){
     thead.innerHTML='';tfoot.innerHTML='';
     tbody.innerHTML='<tr><td class="muted" style="padding:20px">'+
       (cur.works.length?'':'เพิ่ม “งาน” ')+(!cur.works.length&&!cur.students.length?'และ':'')+
       (cur.students.length?'':'“นักเรียน” ')+'ที่แท็บ ⚙️ ก่อน</td></tr>';
-    return;
+    filterStudentRows();updateControls();return;
   }
   var h='<tr><th class="no">เลขที่</th><th class="nm">ชื่อ-สกุล</th>';
   visibleWorks().forEach(function(w){
     var ex=w.type==='สอบ';
-    h+='<th class="'+(ex?'exam':'')+'">'+escapeHtml(w.name)+'<br><span class="'+(ex?'tag-exam':'tag-send')+'">'+(ex?'สอบ /'+(w.max||0):'งานส่ง')+'</span></th>';
+    h+='<th class="'+(ex?'exam':'')+'">'+escapeHtml(w.name)+'<br><span class="'+(ex?'tag-exam':'tag-send')+'">'+(ex?'สอบ /'+(Number(w.max)||0):'งานส่ง')+'</span><br><button class="ghost small" data-bulk="'+escapeHtml(w.id)+'">ทั้งคอลัมน์</button></th>';
   });
   h+='<th>ค้างส่ง</th></tr>'; thead.innerHTML=h;
   var fragment=document.createDocumentFragment();
@@ -372,60 +604,65 @@ function renderGrid(){
     var html='<td class="no">'+escapeHtml(s.no||'')+'</td><td class="nm">'+escapeHtml(s.name||'')+'</td>';
     visibleWorks().forEach(function(w){
       if(w.type==='สอบ'){
-        var sc=val(s.id,w.id); sc=(sc==null?'':sc);
-        html+='<td class="examcell"><input aria-label="'+escapeHtml(s.name+' · '+w.name)+'" inputmode="decimal" type="number" min="0" max="'+(w.max||999)+'" value="'+sc+'" data-s="'+s.id+'" data-w="'+w.id+'"></td>';
+        html+='<td class="examcell">'+scoreInput(s,w)+'</td>';
       } else {
         var value=val(s.id,w.id);
-        html+='<td class="cell '+submissionClass(value)+'" title="คลิก: ส่ง/ไม่ส่ง · ดับเบิลคลิก: ส่งสาย" data-s="'+s.id+'" data-w="'+w.id+'">'+(submissionReceived(value)?submissionLabel(value):'–')+'</td>';
+        html+='<td tabindex="0" class="cell '+submissionClass(value)+'" data-s="'+escapeHtml(s.id)+'" data-w="'+escapeHtml(w.id)+'">'+(value==null?'–':submissionLabel(value))+'</td>';
       }
     });
     var p=pendingCount(s.id);
-    html+='<td class="'+(p?'pend':'pend0')+'" data-pend="'+s.id+'">'+p+'</td>';
+    html+='<td class="'+(p?'pend':'pend0')+'" data-pend="'+escapeHtml(s.id)+'">'+p+'</td>';
     tr.innerHTML=html; fragment.appendChild(tr);
   });
   tbody.replaceChildren(fragment);
-  renderFooter(); filterStudentRows();
+  renderFooter();filterStudentRows();refreshHeat();updateControls();
 }
 /* แถวสรุปท้ายตาราง: สรุปรายงาน (คอลัมน์) ว่าส่งกี่คน/เฉลี่ยเท่าไร */
-function renderFooter(){
+function renderFooter(changed){
   var tfoot=document.querySelector('#grid tfoot');
   if(!cur||!cur.works.length||!cur.students.length){tfoot.innerHTML='';return;}
   var n=cur.students.length;
-  var h='<tr><th class="no"></th><th class="nm">📊 สรุปรายงาน</th>';
-  visibleWorks().forEach(function(w){
+  var h='';
+  var works=visibleWorks(),old=tfoot.rows[0];
+  works.forEach(function(w,i){
+    if(old&&changed!=null&&String(w.id)!==String(changed))return;
     if(w.type==='สอบ'){
       var sum=0,cnt=0;
       cur.students.forEach(function(s){var v=val(s.id,w.id); if(v!==''&&v!=null&&!isNaN(v)){sum+=Number(v);cnt++;}});
       var avg=cnt?Math.round(sum/cnt*100)/100:0;
-      h+='<th class="ft-exam"><span class="ft-pct">'+avg+'</span>/'+(w.max||0)+
+      h+='<th class="ft-exam"><span class="ft-pct">'+avg+'</span>/'+(Number(w.max)||0)+
          '<br><span class="ft-sub">กรอก '+cnt+'/'+n+'</span>'+
-         '<br><span class="ft-rpt" data-rptw="'+w.id+'">📤 ผลสอบ/LINE</span></th>';
+         '<br><span class="ft-rpt" data-rptw="'+escapeHtml(w.id)+'">📤 ผลสอบ/LINE</span></th>';
     } else {
       var c=0,late=0; cur.students.forEach(function(s){if(isSent(s.id,w.id))c++;if(isLate(s.id,w.id))late++;});
-      var pct=n?Math.round(c/n*100):0;
-      var miss=n-c;
-      h+='<th><span class="ft-pct">'+c+'/'+n+'</span> ('+pct+'%)'+
+      var miss=cur.students.filter(s=>needsFollowUp(val(s.id,w.id))).length;
+      var eligible=c+miss,pct=eligible?Math.round(c/eligible*100):0;
+      h+='<th><span class="ft-pct">'+c+'/'+eligible+'</span> ('+pct+'%)'+
          '<br><span class="ft-sub">ค้าง '+miss+' คน'+(late?' · ส่งสาย '+late+' คน':'')+'</span>'+
-         '<br><span class="ft-rpt" data-rptw="'+w.id+'">📤 ตามงาน/LINE</span></th>';
+         '<br><span class="ft-rpt" data-rptw="'+escapeHtml(w.id)+'">📤 ตามงาน/LINE</span></th>';
     }
   });
   // คอลัมน์ค้างส่งรวม
   var totPend=0; cur.students.forEach(function(s){totPend+=pendingCount(s.id);});
-  h+='<th><span class="ft-pct" style="color:'+(totPend?'var(--miss)':'var(--green)')+'">'+totPend+'</span><br><span class="ft-sub">ค้างรวม</span></th></tr>';
-  tfoot.innerHTML=h;
+  h+='<th><span class="ft-pct" style="color:'+(totPend?'var(--miss)':'var(--green)')+'">'+totPend+'</span><br><span class="ft-sub">ค้างรวม</span></th>';
+  if(old&&changed!=null){
+    var i=works.findIndex(w=>String(w.id)===String(changed));
+    var temp=document.createElement('tr');temp.innerHTML=h;
+    if(i>=0)old.cells[i+2].replaceWith(temp.firstElementChild);
+    old.lastElementChild.replaceWith(temp.lastElementChild);
+  }else tfoot.innerHTML='<tr><th class="no"></th><th class="nm">📊 สรุปรายงาน</th>'+h+'</tr>';
 }
 /* คลิกครั้งเดียวสลับส่ง/ไม่ส่ง; ดับเบิลคลิกกำหนดส่งสายเสมอ */
 var submissionFilterTimer=null;
 function markSubmissionCell(cell,value,deferFilter){
-  if(!cur)return;
+  if(!canEdit())return;
   var sid=cell.getAttribute('data-s'),wid=cell.getAttribute('data-w');
-  if(!cur.students.some(function(s){return s.id===sid;})||!cur.works.some(function(w){return w.id===wid&&w.type==='ส่ง';}))return;
-  setVal(sid,wid,value);
+  if(!cur.students.some(s=>String(s.id)===sid)||!cur.works.some(w=>String(w.id)===wid&&w.type==='ส่ง'))return;
+  if(!setVal(sid,wid,value))return;
   cell.className='cell '+submissionClass(value);
-  cell.textContent=submissionReceived(value)?submissionLabel(value):'–';
-  var p=pendingCount(sid),pe=document.querySelector('[data-pend="'+sid+'"]');
-  if(pe){pe.textContent=p;pe.className=p?'pend':'pend0';}
-  renderFooter();updateGradeMetrics();save();
+  cell.textContent=submissionLabel(value);
+  if(typeof patchCells==='function')patchCells([sid],wid);
+  save();
   clearTimeout(submissionFilterTimer);
   // Keep the cell under the pointer until the double-click has completed.
   if(deferFilter)submissionFilterTimer=setTimeout(filterStudentRows,600);
@@ -434,34 +671,219 @@ function markSubmissionCell(cell,value,deferFilter){
 document.querySelector('#grid').addEventListener('click',function(e){
   var c=e.target;if(!c.classList.contains('cell')||e.detail>1)return;
   if(!unlocked){promptUnlock();return;}
-  markSubmissionCell(c,!isSent(c.getAttribute('data-s'),c.getAttribute('data-w')),true);
+  markSubmissionCell(c,scannedSubmission(stampMode,val(c.getAttribute('data-s'),c.getAttribute('data-w'))),stampMode==='toggle');
 });
 document.querySelector('#grid').addEventListener('dblclick',function(e){
   var c=e.target;if(!c.classList.contains('cell'))return;
   e.preventDefault();
   if(!unlocked){promptUnlock();return;}
-  markSubmissionCell(c,'late',false);
+  if(stampMode==='toggle')markSubmissionCell(c,'late',false);
 });
 /* คลิกลิงก์รายงานในแถวสรุปท้ายตาราง */
 document.querySelector('#grid').addEventListener('click',function(e){
   var w=e.target.getAttribute('data-rptw'); if(w)openWorkReport(w);
 });
-/* กรอกคะแนนข้อสอบ */
-document.querySelector('#grid').addEventListener('input',function(e){
-  var t=e.target; var sid=t.getAttribute('data-s'), wid=t.getAttribute('data-w');
-  if(!sid||!wid||t.type!=='number')return;
-  if(!unlocked){t.value=val(sid,wid)==null?'':val(sid,wid);promptUnlock();return;}
-  var work=cur.works.find(function(w){return w.id===wid;});
-  var score=t.value===''?'':Number(t.value);
-  if(t.validity.badInput || (score!=='' && (!Number.isFinite(score)||score<0||(work&&Number(work.max)>0&&score>Number(work.max))))){t.setCustomValidity('คะแนนต้องอยู่ระหว่าง 0 ถึงคะแนนเต็ม');t.reportValidity();return;}
-  t.setCustomValidity('');setVal(sid,wid,score); save();
-  clearTimeout(footerTimer);footerTimer=setTimeout(function(){renderFooter();updateGradeMetrics();},150);
+/* ===== เครื่องมือตารางและการ์ด ===== */
+var riskMode='all',viewMode='grid';
+function matchesRisk(sid,mode){
+  if(mode==='all')return true;
+  if(mode==='pending'||mode==='risk')return pendingCount(sid)>=(mode==='risk'?3:1);
+  return cur.works.some(w=>w.type==='ส่ง'&&val(sid,w.id)===mode);
+}
+function filterStudentRows(){
+  var search=byId('studentSearch').value.trim().toLowerCase(),count=0;
+  document.querySelectorAll('#grid tbody tr[data-student]').forEach(row=>{
+    row.hidden=!row.dataset.search.includes(search)||!matchesRisk(row.dataset.student,riskMode);
+    if(!row.hidden)count++;
+  });
+  document.querySelectorAll('#cardList article').forEach(card=>{
+    card.hidden=!matchesRisk(card.dataset.student,riskMode)||!card.dataset.search.includes(search);
+  });
+  byId('gridCount').textContent=cur?'แสดง '+count+' / '+cur.students.length+' คน · '+visibleWorks().length+' งาน / ข้อสอบ · สรุปทั้งห้อง':'เลือกห้องเรียนเพื่อเริ่มต้น';
+  byId('cardEmpty').hidden=count>0;
+}
+function heatBand(score,max){
+  if(score==null||score===''||!(max>0))return '';
+  var pct=score*100/max;
+  return pct<50?'low':pct<70?'mid':pct<85?'good':'high';
+}
+function paintHeat(input,work){
+  input.dataset.band=byId('heatSwitch').checked?heatBand(val(input.dataset.s,work.id),work.max):'';
+}
+function refreshHeat(){
+  if(!cur)return;
+  var works=new Map(cur.works.map(w=>[String(w.id),w]));
+  document.querySelectorAll('#tab-grid input[data-w]').forEach(el=>paintHeat(el,works.get(el.dataset.w)));
+}
+function updateHistoryButtons(){
+  byId('undoEdit').disabled=!unlocked||cur?.archived===true||!undoSteps.length;
+  byId('redoEdit').disabled=!unlocked||cur?.archived===true||!redoSteps.length;
+}
+function updateControls(){
+  var archived=cur?.archived===true;
+  byId('manageTerm').disabled=!cur;
+  byId('archiveNotice').hidden=!archived;
+  byId('btnRestore').disabled=archived||!unlocked;
+  byId('btnDeleteWs').disabled=Object.values(DB.sets).some(s=>s.archived===true);
+  document.querySelectorAll('#tab-manage input,#tab-manage select,#tab-manage button:not([data-rptw2]),#btnDeleteSet,#scanWork,#tab-grid [data-bulk],#cardList button,#tab-grid input[data-w]').forEach(el=>el.disabled=archived);
+  updateHistoryButtons();
+}
+function patchCells(ids,wid){
+  var target=new Set(ids.map(String)),work=cur.works.find(w=>String(w.id)===String(wid));
+  document.querySelectorAll('#tab-grid [data-s][data-w]').forEach(el=>{
+    var sid=el.dataset.s;
+    if(!target.has(sid)||el.dataset.w!==String(wid))return;
+    var value=val(sid,wid);
+    if(el.type==='number'){
+      if(el.value!==String(value??''))el.value=value??'';
+      el.setCustomValidity('');paintHeat(el,work);
+    }else if(el.dataset.mode){
+      el.setAttribute('aria-pressed',String(value===scannedSubmission(el.dataset.mode)));
+    }else{
+      el.className='cell '+submissionClass(value);
+      el.textContent=value==null?'–':submissionLabel(value);
+    }
+  });
+  document.querySelectorAll('#tab-grid [data-pend]').forEach(el=>{
+    if(!target.has(el.dataset.pend))return;
+    var p=pendingCount(el.dataset.pend);
+    el.textContent=p;el.className=p?'pend':'pend0';
+  });
+  renderFooter(wid);updateGradeMetrics();updateHistoryButtons();
+}
+function finishChange(ids,wid){
+  clearTimeout(submissionFilterTimer);
+  patchCells(ids,wid);filterStudentRows();save();
+}
+function runHistory(redo){
+  var step=(redo?redoSteps:undoSteps).at(-1);
+  if(!step)return;
+  if(replayEdit(redo))finishChange(step.changes.map(c=>c.sid),step.wid);
+  else if(unlocked){resetHistory();updateHistoryButtons();alert('ข้อมูลเปลี่ยนไปแล้ว ยกเลิกการย้อนรายการ');}
+}
+byId('undoEdit').onclick=()=>runHistory(false);
+byId('redoEdit').onclick=()=>runHistory(true);
+byId('heatSwitch').onchange=refreshHeat;
+document.addEventListener('keydown',e=>{
+  if(byId('tab-grid').classList.contains('hide')||!byId('wsLandingScreen').classList.contains('hide')||document.querySelector('dialog[open]'))return;
+  if((e.ctrlKey||e.metaKey)&&['z','y'].includes(e.key.toLowerCase())){
+    if(e.target.matches('input:not([data-w]),textarea,[contenteditable]'))return;
+    e.preventDefault();runHistory(e.key.toLowerCase()==='y'||e.shiftKey);
+  }
 });
+byId('grid').addEventListener('keydown',e=>{
+  var pos=e.target.closest('[data-s]');
+  if(!pos)return;
+  if(e.key===' '&&pos.matches('.cell')){e.preventDefault();pos.click();return;}
+  var delta={ArrowUp:[-1,0],ArrowDown:[1,0],Enter:[1,0],ArrowLeft:[0,-1],ArrowRight:[0,1]}[e.key];
+  if(!delta)return;
+  e.preventDefault();
+  var rows=Array.from(document.querySelectorAll('#grid tbody tr:not([hidden])'));
+  var row=rows[rows.indexOf(pos.closest('tr'))+delta[0]];
+  var next=row?.cells[pos.closest('td').cellIndex+delta[1]];
+  var focus=next?.matches('.cell')?next:next?.querySelector('input');
+  if(focus){focus.focus();focus.select?.();focus.scrollIntoView({block:'nearest',inline:'nearest'});}
+});
+function selectMode(container,attr,mode){
+  byId(container).querySelectorAll('button').forEach(b=>b.setAttribute('aria-pressed',String(b.dataset[attr]===mode)));
+}
+function chooseRisk(mode){
+  riskMode=mode;selectMode('riskBar','risk',mode);
+  byId('onlyPending').checked=mode==='pending';filterStudentRows();
+}
+byId('stampBar').onclick=e=>{
+  if(!e.target.dataset.stamp)return;
+  stampMode=e.target.dataset.stamp;selectMode('stampBar','stamp',stampMode);
+  byId('stampHint').textContent=stampMode==='toggle'?'คลิกเพื่อสลับส่ง / ไม่ส่ง · ดับเบิลคลิกเพื่อส่งสาย':'แตะช่องงานเพื่อลงสถานะทันที';
+};
+byId('riskBar').onclick=e=>{if(e.target.dataset.risk)chooseRisk(e.target.dataset.risk);};
+byId('viewBar').onclick=e=>{
+  if(!e.target.dataset.view)return;
+  var prevView=viewMode;
+  viewMode=e.target.dataset.view;selectMode('viewBar','view',viewMode);
+  if(viewMode==='person'||(prevView==='work'&&viewMode==='grid'))byId('workFilter').value='';
+  renderGrid();
+};
+function scoreInput(s,w){
+  return '<input aria-label="'+escapeHtml(s.name+' · '+w.name)+'" inputmode="decimal" type="number" step="any" min="0" max="'+(Number(w.max)||999)+'" value="'+escapeHtml(val(s.id,w.id)??'')+'" data-s="'+escapeHtml(s.id)+'" data-w="'+escapeHtml(w.id)+'">';
+}
+function renderCards(){
+  var single=viewMode==='work',cards=viewMode!=='grid',list=byId('cardList');
+  byId('grid').parentElement.hidden=cards;
+  byId('cards').hidden=!cards;byId('stampTools').hidden=cards;
+  byId('workFilter').options[0].disabled=single;
+  if(single&&!byId('workFilter').value&&cur?.works.length)byId('workFilter').selectedIndex=1;
+  list.replaceChildren();
+  if(!cards||!cur?.works.length)return;
+  var works=visibleWorks();
+  cur.students.forEach(s=>{
+    var card=document.createElement('article');
+    card.dataset.student=s.id;card.dataset.search=(s.no+' '+s.name).toLowerCase();
+    card.innerHTML='<header><b>'+escapeHtml(s.no)+' · '+escapeHtml(s.name)+'</b><span>ค้าง <b data-pend="'+escapeHtml(s.id)+'">'+pendingCount(s.id)+'</b></span></header>'+
+      works.map(w=>{
+        var value=val(s.id,w.id);
+        return '<section><strong>'+escapeHtml(w.name)+'</strong>'+(w.type==='สอบ'?
+          '<label>เต็ม '+(Number(w.max)||0)+' คะแนน '+scoreInput(s,w)+'</label>':
+          '<div class="status-options">'+statusOptions.map(([mode,v,label,cls])=>
+            '<button class="'+cls+'" data-s="'+escapeHtml(s.id)+'" data-w="'+escapeHtml(w.id)+'" data-mode="'+mode+'" aria-pressed="'+(value===v)+'">'+label+'</button>').join('')+'</div>')+'</section>';
+      }).join('');
+    list.append(card);
+  });
+}
+byId('cardList').onclick=e=>{
+  var {mode,s,w}=e.target.dataset;
+  if(mode&&setVal(s,w,scannedSubmission(mode)))finishChange([s],w);
+};
+function editScore(e){
+  var t=e.target,{s,w}=t.dataset;
+  if(!s||!w||t.type!=='number')return;
+  if(!canEdit()){t.value=val(s,w)??'';return;}
+  var score=t.value===''?'':Number(t.value);
+  t.setCustomValidity('');
+  if(!t.validity.valid){t.setCustomValidity('คะแนนต้องอยู่ระหว่าง 0 ถึงคะแนนเต็ม');t.reportValidity();return;}
+  if(setVal(s,w,score))finishChange([s],w);
+}
+byId('tab-grid').addEventListener('input',editScore);
+byId('tab-grid').addEventListener('focusout',e=>{
+  var t=e.target;
+  if(cur&&t.dataset.w&&t.type==='number'&&!t.validity.valid){t.value=val(t.dataset.s,t.dataset.w)??'';t.setCustomValidity('');}
+});
+function filteredIds(){
+  return Array.from(document.querySelectorAll('#grid tbody tr[data-student]:not([hidden])'),row=>row.dataset.student);
+}
+byId('grid').addEventListener('click',e=>{
+  var wid=e.target.dataset.bulk;
+  if(!wid||!canEdit())return;
+  var work=cur.works.find(w=>String(w.id)===wid),exam=work.type==='สอบ';
+  byId('bulkDlg').dataset.work=wid;
+  byId('bulkDlg').dataset.source=curKey;
+  byId('bulkName').textContent=work.name;
+  byId('bulkScope').replaceChildren(new Option('เฉพาะที่กรอง · '+filteredIds().length+' คน','filtered'),new Option('ทั้งห้อง · '+cur.students.length+' คน','all'));
+  byId('bulkValue').replaceChildren(...(exam?[new Option('กรอกคะแนน','score')]:statusOptions.map(o=>new Option(o[2],o[0]))),new Option('ล้างค่า','clear'));
+  byId('bulkScore').value='';byId('bulkScore').max=Number(work.max)||999;
+  byId('bulkValue').onchange();byId('bulkDlg').showModal();
+});
+byId('bulkValue').onchange=function(){byId('bulkScore').hidden=this.value!=='score';};
+byId('applyBulk').onclick=function(){
+  var {work,source}=byId('bulkDlg').dataset,mode=byId('bulkValue').value,input=byId('bulkScore');
+  if(!canEdit()||source!==curKey)return;
+  if(mode==='score'&&!input.reportValidity())return;
+  var ids=byId('bulkScope').value==='all'?cur.students.map(s=>s.id):filteredIds();
+  var value=mode==='score'?Number(input.value):scannedSubmission(mode);
+  if(changeColumn(ids,work,value))finishChange(ids,work);
+  byId('bulkDlg').close();
+};
 
 /* ===== จัดการงาน ===== */
 function toggleMax(){ document.getElementById('maxWrap').style.display =
   document.getElementById('newWorkType').value==='สอบ'?'':'none'; }
 document.getElementById('newWorkType').onchange=toggleMax;
+function workExtras(w,i){
+  var attr=' data-i="'+i+'" data-f="';
+  return '<label>หมวด<input list="categories" value="'+escapeHtml(w.category)+'"'+attr+'category"></label>'+
+    '<label>น้ำหนัก %<input type="number" min="0" max="100" step="any" value="'+escapeHtml(w.weight??'')+'"'+attr+'weight"></label>'+
+    '<label>กำหนดส่ง<input type="date" value="'+escapeHtml(w.dueDate)+'"'+attr+'dueDate"></label>';
+}
 function renderWorks(){
   var box=document.getElementById('workList'); box.innerHTML='';
   if(!cur){box.innerHTML='<div class="muted">เปิดห้องก่อน</div>';return;}
@@ -470,38 +892,44 @@ function renderWorks(){
     var d=document.createElement('div'); d.className='work-row';
     d.innerHTML='<span class="'+(w.type==='สอบ'?'tag-exam':'tag-send')+'">'+(w.type==='สอบ'?'สอบ':'งานส่ง')+'</span>'+
       '<input value="'+escapeHtml(w.name)+'" data-i="'+i+'" data-f="name" style="flex:2;min-width:160px">'+
-      (w.type==='สอบ'?'<input type="number" min="0" value="'+(w.max||0)+'" data-i="'+i+'" data-f="max" title="คะแนนเต็ม" style="width:90px">':'')+
-      '<button class="ghost small" data-rptw2="'+escapeHtml(w.id)+'">📤 รายงาน/LINE</button>'+
+      (w.type==='สอบ'?'<input type="number" min="0" value="'+(Number(w.max)||0)+'" data-i="'+i+'" data-f="max" title="คะแนนเต็ม" style="width:90px">':'')+
+      workExtras(w,i)+'<button class="ghost small" data-rptw2="'+escapeHtml(w.id)+'">📤 รายงาน/LINE</button>'+
       '<button class="danger small" data-delw="'+i+'">✕</button>';
     box.appendChild(d);
   });
 }
 document.getElementById('workList').addEventListener('input',function(e){
   var i=e.target.getAttribute('data-i'); if(i==null)return;
+  if(!canEdit()||!e.target.validity.valid)return;
   var f=e.target.getAttribute('data-f');
-  cur.works[Number(i)][f]= f==='max'?Number(e.target.value):e.target.value;
-  if(f==='name'||f==='max')renderGrid();
+  cur.works[Number(i)][f]= f==='max'||(f==='weight'&&e.target.value!=='')?Number(e.target.value):e.target.value;
+  if(f==='name'||f==='max'){updateWorkFilter();renderGrid();}
   save();
 });
 document.getElementById('workList').addEventListener('click',function(e){
   var r=e.target.getAttribute('data-rptw2'); if(r){openWorkReport(r);return;}
   var d=e.target.getAttribute('data-delw'); if(d==null)return;
+  if(!canEdit())return;
   if(confirm('ลบงานนี้? (คะแนน/สถานะของงานนี้จะหายไป)')){
     var w=cur.works[Number(d)];
     Object.keys(cur.data).forEach(function(sid){ if(cur.data[sid]) delete cur.data[sid][w.id]; });
-    cur.works.splice(Number(d),1); renderWorks(); renderGrid(); updateLabel(); save();
+    cur.works.splice(Number(d),1); renderWorks(); resetHistory(); updateLabel(); save();
   }
 });
 document.getElementById('btnAddWork').onclick=function(){
   if(!cur){alert('เปิดห้องก่อน');return;}
-  var name=document.getElementById('newWorkName').value.trim();
   var type=document.getElementById('newWorkType').value;
+  if(!canEdit()||!byId('newWeight').reportValidity()||(type==='สอบ'&&!byId('newWorkMax').reportValidity()))return;
+  var name=document.getElementById('newWorkName').value.trim();
   var max=Number(document.getElementById('newWorkMax').value)||0;
   if(!name){alert('ใส่ชื่องาน');return;}
   var w={id:uid('w'),name:name,type:type}; if(type==='สอบ')w.max=max;
+  w.category=byId('newCategory').value.trim();
+  w.weight=byId('newWeight').value===''?'':Number(byId('newWeight').value);
+  w.dueDate=byId('newDue').value;
   cur.works.push(w);
   document.getElementById('newWorkName').value='';
-  renderWorks(); renderGrid(); updateLabel(); save();
+  renderWorks(); resetHistory(); updateLabel(); save();
 };
 
 /* ===== จัดการนักเรียน ===== */
@@ -531,34 +959,40 @@ function renderStudents(){
 }
 document.getElementById('stuTable').addEventListener('input',function(e){
   var i=e.target.getAttribute('data-i'); if(i==null)return;
+  if(!canEdit())return;
   cur.students[Number(i)][e.target.getAttribute('data-f')]=e.target.value; save();
 });
 document.getElementById('stuTable').addEventListener('click',function(e){
   var d=e.target.getAttribute('data-dels'); if(d==null)return;
+  if(!canEdit())return;
   if(confirm('ลบนักเรียนคนนี้?')){
     var s=cur.students[Number(d)]; delete cur.data[s.id];
-    cur.students.splice(Number(d),1); renderStudents(); renderGrid(); updateLabel(); save();
+    cur.students.splice(Number(d),1); renderStudents(); resetHistory(); updateLabel(); save();
   }
 });
 document.getElementById('copyFrom').onchange=function(){
   var k=this.value; this.value='';
   if(!k||!cur||!DB.sets[k])return;
+  if(!canEdit())return;
   var src=DB.sets[k];
   if(cur.students.length && !confirm('แทนรายชื่อเดิม '+cur.students.length+' คน ด้วยรายชื่อจาก '+src.room+' · '+src.subject+' ('+src.students.length+' คน)?'))return;
   cur.students=src.students.map(function(s){return {id:uid('s'),no:s.no,name:s.name};});
-  renderStudents(); renderGrid(); updateLabel(); save();
+  renderStudents(); resetHistory(); updateLabel(); save();
 };
 document.getElementById('btnRoster').onclick=async function(){
+  var source=curKey;
   await ensureWorkRoster();
+  if(!canEdit()||source!==curKey)return;
   if(!cur){alert('เปิดห้องก่อน');return;}
   var list=(ROSTER[cur.room]||[]).map(function(s){return {id:uid('s'),no:s.no,name:s.name};});
   if(!list.length){alert('ไม่พบทะเบียนของห้อง '+cur.room+'\n(ห้องนี้ไม่มีในไฟล์รายชื่อ)');return;}
   if(cur.students.length && !confirm('แทนรายชื่อเดิม '+cur.students.length+' คน ด้วยทะเบียนห้อง '+cur.room+' ('+list.length+' คน)?'))return;
-  cur.students=list; renderStudents(); renderGrid(); updateLabel(); save();
+  cur.students=list; renderStudents(); resetHistory(); updateLabel(); save();
 };
 document.getElementById('btnAddStudent').onclick=function(){
   if(!cur){alert('เปิดห้องก่อน');return;}
-  cur.students.push({id:uid('s'),no:cur.students.length+1,name:''}); renderStudents(); renderGrid(); updateLabel(); save();
+  if(!canEdit())return;
+  cur.students.push({id:uid('s'),no:cur.students.length+1,name:''}); renderStudents(); resetHistory(); updateLabel(); save();
 };
 
 /* ===== นำเข้ารายชื่อจากไฟล์ Excel/CSV ===== */
@@ -590,11 +1024,12 @@ function rowsToStudents(rows){
   });
   return out;
 }
-function applyImport(rows){
+function applyImport(rows,source){
+  if(!canEdit()||(source&&source!==cur))return;
   var studs=rowsToStudents(rows);
   if(!studs.length){alert('อ่านรายชื่อจากไฟล์ไม่ได้ — ตรวจว่ามีคอลัมน์ชื่อ-สกุล');return;}
   if(cur.students.length && !confirm('พบ '+studs.length+' คนในไฟล์ — แทนรายชื่อเดิม '+cur.students.length+' คน?'))return;
-  cur.students=studs; renderStudents(); renderGrid(); updateLabel(); save();
+  cur.students=studs; renderStudents(); resetHistory(); updateLabel(); save();
   alert('นำเข้า '+studs.length+' คน สำเร็จ');
 }
 function loadXLSX(cb){ if(window.XLSX)return cb();
@@ -604,6 +1039,8 @@ function loadXLSX(cb){ if(window.XLSX)return cb();
 }
 document.getElementById('btnFile').onclick=function(){ if(!cur){alert('เปิดห้องก่อน');return;} document.getElementById('rosterFile').click(); };
 document.getElementById('rosterFile').onchange=function(e){
+  if(!canEdit())return;
+  var source=cur;
   var f=e.target.files[0]; if(!f)return; var nm=f.name.toLowerCase();
   if(/\.(xlsx|xls)$/.test(nm)){
     loadXLSX(function(){
@@ -611,13 +1048,13 @@ document.getElementById('rosterFile').onchange=function(e){
       r.onload=function(){
         try{ var wb=XLSX.read(new Uint8Array(r.result),{type:'array'});
           var ws=wb.Sheets[wb.SheetNames[0]];
-          applyImport(XLSX.utils.sheet_to_json(ws,{header:1,defval:''}));
+          applyImport(XLSX.utils.sheet_to_json(ws,{header:1,defval:''}),source);
         }catch(err){alert('อ่านไฟล์ Excel ไม่สำเร็จ');}
       };
       r.readAsArrayBuffer(f);
     });
   } else {
-    var r=new FileReader(); r.onload=function(){ applyImport(parseCSV(r.result)); }; r.readAsText(f);
+    var r=new FileReader(); r.onload=function(){ applyImport(parseCSV(r.result),source); }; r.readAsText(f);
   }
   e.target.value='';
 };
@@ -625,6 +1062,7 @@ var importDlg=document.getElementById('importDlg');
 document.getElementById('btnImport').onclick=function(){ if(!cur){alert('เปิดห้องก่อน');return;} importDlg.showModal(); };
 document.getElementById('iCancel').onclick=function(){importDlg.close();};
 document.getElementById('iOk').onclick=function(){
+  if(!canEdit())return;
   var txt=document.getElementById('importText').value.trim();
   if(txt){ txt.split('\n').forEach(function(line){
     line=line.trim(); if(!line)return;
@@ -634,7 +1072,7 @@ document.getElementById('iOk').onclick=function(){
     cur.students.push({id:uid('s'),no:no,name:name});
   }); }
   document.getElementById('importText').value=''; importDlg.close();
-  renderStudents(); renderGrid(); updateLabel(); save();
+  renderStudents(); resetHistory(); updateLabel(); save();
 };
 
 /* ===== สำรอง/กู้คืน ===== */
@@ -644,21 +1082,6 @@ document.getElementById('btnBackup').onclick=function(){
   a.download='สำรองข้อมูลติดตามงาน_'+new Date().toISOString().slice(0,10)+'.json'; a.click();
 };
 document.getElementById('btnRestore').onclick=function(){document.getElementById('restoreFile').click();};
-document.getElementById('restoreFile').onchange=function(e){
-  var f=e.target.files[0]; if(!f)return;
-  var r=new FileReader();
-  r.onload=function(){
-    try{ var d=JSON.parse(r.result); if(!d.sets)throw 0;
-      if(!confirm('กู้คืนข้อมูลจากไฟล์? ข้อมูลปัจจุบันจะถูกทับ'))return;
-      DB=d; curKey=null; cur=null; save(); renderSetBar();
-      document.querySelector('#grid thead').innerHTML=''; document.querySelector('#grid tbody').innerHTML='';
-      document.getElementById('curLabel').textContent='— ยังไม่ได้เลือกห้อง —';
-      alert('กู้คืนสำเร็จ');
-    }catch(err){ alert('ไฟล์ไม่ถูกต้อง'); }
-  };
-  r.readAsText(f); e.target.value='';
-};
-
 /* ===== สรุป ===== */
 function renderSummary(){
   document.getElementById('sumLabel').textContent=cur?('— '+cur.room+' · '+cur.subject):'';
@@ -670,16 +1093,17 @@ function renderSummary(){
   var examWorks=cur.works.filter(function(w){return w.type==='สอบ';});
   var nStu=cur.students.length;
   var cells=nStu*sendWorks.length, sent=0;
-  cur.students.forEach(function(s){sendWorks.forEach(function(w){if(isSent(s.id,w.id))sent++;});});
+  cur.students.forEach(function(s){sendWorks.forEach(function(w){if(isSent(s.id,w.id))sent++;else if(!needsFollowUp(val(s.id,w.id)))cells--;});});
   var rate=cells?Math.round(sent/cells*100):0;
   grid.innerHTML=stat(nStu,'นักเรียน')+stat(sendWorks.length,'งานส่ง')+stat(examWorks.length,'ข้อสอบ')+
     stat((cells?sent:0)+'/'+cells,'ส่งแล้ว')+stat(rate+'%','อัตราส่งรวม');
   // bars งานส่ง
   bars.innerHTML = sendWorks.length ? sendWorks.map(function(w){
     var c=0,late=0; cur.students.forEach(function(s){if(isSent(s.id,w.id))c++;if(isLate(s.id,w.id))late++;});
-    var pct=nStu?Math.round(c/nStu*100):0;
+    var eligible=c+cur.students.filter(s=>needsFollowUp(val(s.id,w.id))).length;
+    var pct=eligible?Math.round(c/eligible*100):0;
     return '<div class="barline"><div class="nm">'+escapeHtml(w.name)+'</div><div class="barbg">'+
-      '<div class="barfill" style="width:'+pct+'%"></div></div><div style="width:96px;font-size:13px">'+c+'/'+nStu+' ('+pct+'%)</div></div>';
+      '<div class="barfill" style="width:'+pct+'%"></div></div><div style="width:96px;font-size:13px">'+c+'/'+eligible+' ('+pct+'%)</div></div>';
   }).join('') : '<div class="muted">ไม่มีงานส่ง</div>';
   // ค่าเฉลี่ยข้อสอบ
   if(examWorks.length){
@@ -688,12 +1112,12 @@ function renderSummary(){
       var sum=0,cnt=0; cur.students.forEach(function(s){var v=val(s.id,w.id); if(v!==''&&v!=null&&!isNaN(v)){sum+=Number(v);cnt++;}});
       var avg=cnt?(sum/cnt):0;
       return '<div class="barline"><div class="nm">'+escapeHtml(w.name)+'</div>'+
-        '<div style="flex:1;font-size:13px">เฉลี่ย '+(Math.round(avg*100)/100)+' / '+(w.max||0)+' (กรอกแล้ว '+cnt+'/'+nStu+' คน)</div></div>';
+        '<div style="flex:1;font-size:13px">เฉลี่ย '+(Math.round(avg*100)/100)+' / '+(Number(w.max)||0)+' (กรอกแล้ว '+cnt+'/'+nStu+' คน)</div></div>';
     }).join('');
   }
   // ค้างส่ง
   var rows=cur.students.map(function(s){
-    var pend=sendWorks.filter(function(w){return !isSent(s.id,w.id);});
+    var pend=sendWorks.filter(function(w){return needsFollowUp(val(s.id,w.id));});
     return {s:s,pend:pend};
   }).filter(function(x){return x.pend.length>0;}).sort(function(a,b){return b.pend.length-a.pend.length;});
   miss.innerHTML = rows.length ? '<ul class="miss-list">'+rows.map(function(x){
@@ -717,11 +1141,11 @@ function statBox(num,cap,color){
 function buildReportHtml(){
   var sendWorks=cur.works.filter(function(w){return w.type==='ส่ง';});
   var nStu=cur.students.length, cells=nStu*sendWorks.length, sent=0;
-  cur.students.forEach(function(s){sendWorks.forEach(function(w){if(isSent(s.id,w.id))sent++;});});
+  cur.students.forEach(function(s){sendWorks.forEach(function(w){if(isSent(s.id,w.id))sent++;else if(!needsFollowUp(val(s.id,w.id)))cells--;});});
   var rate=cells?Math.round(sent/cells*100):0;
   var rc=rate>=80?'#1f6f3e':rate>=60?'#e0a800':'#c0392b';
   var rows=cur.students.map(function(s){
-    var pend=sendWorks.filter(function(w){return !isSent(s.id,w.id);});return {s:s,pend:pend};
+    var pend=sendWorks.filter(function(w){return needsFollowUp(val(s.id,w.id));});return {s:s,pend:pend};
   }).filter(function(x){return x.pend.length>0;}).sort(function(a,b){return b.pend.length-a.pend.length;});
   var pendHtml=rows.length
     ? '<table style="width:100%;border-collapse:collapse;font-size:15px"><tr style="background:#2c4a39;color:#f4f1e6">'+
@@ -775,7 +1199,9 @@ function setStats(s){
   var nStu=(s.students||[]).length;
   var cells=nStu*sendWorks.length, sent=0;
   (s.students||[]).forEach(function(st){ sendWorks.forEach(function(w){
-    if(data[st.id] && submissionReceived(data[st.id][w.id])) sent++; }); });
+    var value=data[st.id]?.[w.id];
+    if(submissionReceived(value))sent++;
+    else if(!needsFollowUp(value))cells--; }); });
   var rate=cells?Math.round(sent/cells*100):0;
   return {sendWorks:sendWorks,examWorks:examWorks,nStu:nStu,cells:cells,sent:sent,rate:rate,data:data};
 }
@@ -799,11 +1225,12 @@ function renderAll(){
       if(w.type==='สอบ'){
         var sum=0,cnt=0; (s.students||[]).forEach(function(stu){var v=st.data[stu.id]?st.data[stu.id][w.id]:undefined; if(v!==''&&v!=null&&!isNaN(v)){sum+=Number(v);cnt++;}});
         var avg=cnt?Math.round(sum/cnt*100)/100:0;
-        return '<span class="chip" style="cursor:default"><span class="tag-exam">สอบ</span> '+escapeHtml(w.name)+' <small>เฉลี่ย '+avg+'/'+(w.max||0)+'</small></span>';
+        return '<span class="chip" style="cursor:default"><span class="tag-exam">สอบ</span> '+escapeHtml(w.name)+' <small>เฉลี่ย '+avg+'/'+(Number(w.max)||0)+'</small></span>';
       }
       var c=0; (s.students||[]).forEach(function(stu){if(st.data[stu.id]&&submissionReceived(st.data[stu.id][w.id]))c++;});
-      var pct=st.nStu?Math.round(c/st.nStu*100):0;
-      return '<span class="chip" style="cursor:default"><span class="tag-send">ส่ง</span> '+escapeHtml(w.name)+' <small>'+c+'/'+st.nStu+' ('+pct+'%)</small></span>';
+      var eligible=c+s.students.filter(stu=>needsFollowUp(st.data[stu.id]?.[w.id])).length;
+      var pct=eligible?Math.round(c/eligible*100):0;
+      return '<span class="chip" style="cursor:default"><span class="tag-send">ส่ง</span> '+escapeHtml(w.name)+' <small>'+c+'/'+eligible+' ('+pct+'%)</small></span>';
     }).join('');
     var rc=st.rate>=80?'var(--green)':st.rate>=60?'#e0a800':'var(--miss)';
     return '<div style="margin-bottom:16px;padding-bottom:12px;border-bottom:1px dashed var(--line)">'+
@@ -816,7 +1243,7 @@ function renderAll(){
   keys.forEach(function(k){
     var s=DB.sets[k], st=setStats(s);
     (s.students||[]).forEach(function(stu){
-      var pend=st.sendWorks.filter(function(w){return !(st.data[stu.id]&&submissionReceived(st.data[stu.id][w.id]));});
+      var pend=st.sendWorks.filter(function(w){return needsFollowUp(st.data[stu.id]?.[w.id]);});
       if(pend.length) allRows.push({room:s.room,subject:s.subject,stu:stu,pend:pend});
     });
   });
@@ -850,7 +1277,7 @@ document.getElementById('btnExportXLSX').onclick=function(){
       keys.forEach(function(k){
         var s=DB.sets[k], st=setStats(s), works=s.works||[];
         var head=['เลขที่','ชื่อ-สกุล'];
-        works.forEach(function(w){head.push(w.name+(w.type==='สอบ'?' (สอบ/'+(w.max||0)+')':' (ส่ง)'));});
+        works.forEach(function(w){head.push(w.name+(w.type==='สอบ'?' (สอบ/'+(Number(w.max)||0)+')':' (ส่ง)'));});
         head.push('ค้างส่ง');
         var aoa=[[s.room+' · '+s.subject],['อัตราส่งรวม '+st.rate+'%  ·  '+st.sent+'/'+st.cells+' ช่อง  ·  '+thaiDate(new Date())],[],head];
         (s.students||[]).forEach(function(stu){
@@ -858,7 +1285,7 @@ document.getElementById('btnExportXLSX').onclick=function(){
           works.forEach(function(w){
             var v=st.data[stu.id]?st.data[stu.id][w.id]:undefined;
             if(w.type==='สอบ'){ row.push(v===''||v==null||isNaN(v)?'':Number(v)); }
-            else { var sent=submissionReceived(v); row.push(submissionLabel(v)); if(!sent)pend++; }
+            else { row.push(submissionLabel(v)); if(needsFollowUp(v))pend++; }
           });
           row.push(pend);
           aoa.push(row);
@@ -866,10 +1293,10 @@ document.getElementById('btnExportXLSX').onclick=function(){
         // แถวสรุปท้าย
         var foot=['','📊 สรุปรายงาน'];
         works.forEach(function(w){
-          if(w.type==='สอบ'){var sm=0,cn=0;(s.students||[]).forEach(function(stu){var v=st.data[stu.id]?st.data[stu.id][w.id]:undefined;if(v!==''&&v!=null&&!isNaN(v)){sm+=Number(v);cn++;}});foot.push('เฉลี่ย '+(cn?Math.round(sm/cn*100)/100:0)+'/'+(w.max||0));}
-          else{var c=0;(s.students||[]).forEach(function(stu){if(st.data[stu.id]&&submissionReceived(st.data[stu.id][w.id]))c++;});foot.push('ส่ง '+c+'/'+st.nStu);}
+          if(w.type==='สอบ'){var sm=0,cn=0;(s.students||[]).forEach(function(stu){var v=st.data[stu.id]?st.data[stu.id][w.id]:undefined;if(v!==''&&v!=null&&!isNaN(v)){sm+=Number(v);cn++;}});foot.push('เฉลี่ย '+(cn?Math.round(sm/cn*100)/100:0)+'/'+(Number(w.max)||0));}
+          else{var c=0,el=0;(s.students||[]).forEach(function(stu){var v=st.data[stu.id]?.[w.id];if(submissionReceived(v)){c++;el++;}else if(needsFollowUp(v))el++;});foot.push('ส่ง '+c+'/'+el);}
         });
-        var totPend=0;(s.students||[]).forEach(function(stu){st.sendWorks.forEach(function(w){if(!(st.data[stu.id]&&submissionReceived(st.data[stu.id][w.id])))totPend++;});});
+        var totPend=0;(s.students||[]).forEach(function(stu){st.sendWorks.forEach(function(w){if(needsFollowUp(st.data[stu.id]?.[w.id]))totPend++;});});
         foot.push(totPend);
         aoa.push(foot);
         var ws=XLSX.utils.aoa_to_sheet(aoa);
@@ -934,7 +1361,7 @@ var workRptDlg=document.getElementById('workRptDlg');
 var curRptWork=null;
 function openWorkReport(wid){
   if(!cur){return;}
-  var w=null; cur.works.forEach(function(x){if(x.id===wid)w=x;});
+  var w=null; cur.works.forEach(function(x){if(String(x.id)===wid)w=x;});
   if(!w){return;}
   if(!cur.students.length){alert('ยังไม่มีนักเรียนในห้องนี้');return;}
   curRptWork=w;
@@ -966,7 +1393,7 @@ function buildWorkReportHtml(w){
   var headLabel=w.type==='สอบ'?'📋 รายงานผลสอบ':'📋 รายงานการตามงาน';
   var head='<div style="background:#2c4a39;color:#f4f1e6;padding:20px 26px">'+
     '<div style="font-size:24px;font-weight:700">'+headLabel+'</div>'+
-    '<div style="font-size:18px;margin-top:3px;font-weight:600">'+escapeHtml(w.name)+(w.type==='สอบ'?' <span style="opacity:.85;font-size:15px">(เต็ม '+(w.max||0)+' คะแนน)</span>':'')+'</div>'+
+    '<div style="font-size:18px;margin-top:3px;font-weight:600">'+escapeHtml(w.name)+(w.type==='สอบ'?' <span style="opacity:.85;font-size:15px">(เต็ม '+(Number(w.max)||0)+' คะแนน)</span>':'')+'</div>'+
     (title?'<div style="font-size:15px;margin-top:2px;opacity:.92">'+escapeHtml(title)+'</div>':'')+
     '<div style="font-size:15px;margin-top:2px;opacity:.92">'+escapeHtml(cur.room)+' · '+escapeHtml(cur.subject)+'</div>'+
     '<div style="font-size:13px;margin-top:2px;opacity:.8">ณ วันที่ '+thaiDate(new Date())+'</div></div>';
@@ -987,11 +1414,11 @@ function buildWorkReportHtml(w){
       return '<tr><td style="padding:7px;border:1px solid #e2e0d4;text-align:center">'+escapeHtml(s.no||'')+'</td>'+
         '<td style="padding:7px;border:1px solid #e2e0d4">'+escapeHtml(s.name||'')+'</td>'+
         (has
-          ? '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;font-weight:700">'+Number(v)+' <span style="color:#8a948e;font-weight:400">/ '+(w.max||0)+'</span></td>'
+          ? '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;font-weight:700">'+Number(v)+' <span style="color:#8a948e;font-weight:400">/ '+(Number(w.max)||0)+'</span></td>'
           : '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;color:#c0392b;font-weight:700">ขาดสอบ</td>')+'</tr>';
     }).join('');
     body='<div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap">'+
-      statBox(avg+' / '+(w.max||0),'คะแนนเฉลี่ย','#2c4a39')+
+      statBox(avg+' / '+(Number(w.max)||0),'คะแนนเฉลี่ย','#2c4a39')+
       statBox(scored.length?max:'-','สูงสุด','#1f6f3e')+
       statBox(scored.length?min:'-','ต่ำสุด','#8a5a00')+
       statBox(scored.length+'/'+n,'ทำข้อสอบ','#2c4a39')+
@@ -1003,8 +1430,8 @@ function buildWorkReportHtml(w){
         '<b style="color:#c0392b">ขาดสอบ '+absent.length+' คน:</b> '+absent.map(function(s){return escapeHtml((s.no?s.no+'. ':'')+s.name);}).join(', ')+'</div>' : '');
   } else {
     var sentL=[],missL=[];
-    cur.students.forEach(function(s){ (isSent(s.id,w.id)?sentL:missL).push(s); });
-    var pct=n?Math.round(sentL.length/n*100):0;
+    cur.students.forEach(function(s){ if(isSent(s.id,w.id))sentL.push(s);else if(needsFollowUp(val(s.id,w.id)))missL.push(s); });
+    var pct=sentL.length?Math.round(sentL.length/(sentL.length+missL.length)*100):0;
     var rc=pct>=80?'#1f6f3e':pct>=60?'#e0a800':'#c0392b';
     var rows=cur.students.map(function(s){
       var sent=isSent(s.id,w.id);
@@ -1012,7 +1439,7 @@ function buildWorkReportHtml(w){
         '<td style="padding:7px;border:1px solid #e2e0d4">'+escapeHtml(s.name||'')+'</td>'+
         (sent
           ? '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;color:'+(isLate(s.id,w.id)?'#9a5800':'#1f6f3e')+';font-weight:700">'+(isLate(s.id,w.id)?'◷ ส่งสาย':'✓ ส่งแล้ว')+'</td>'
-          : '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;color:#c0392b;font-weight:700">✗ ยังไม่ส่ง</td>')+'</tr>';
+          : '<td style="padding:7px;border:1px solid #e2e0d4;text-align:center;color:'+(needsFollowUp(val(s.id,w.id))?'#c0392b':'#465a6e')+';font-weight:700">'+submissionLabel(val(s.id,w.id))+'</td>')+'</tr>';
     }).join('');
     body='<div style="display:flex;gap:10px;margin-bottom:16px;flex-wrap:wrap">'+
       statBox(n,'นักเรียน','#2c4a39')+
@@ -1039,7 +1466,7 @@ document.querySelectorAll('.tab').forEach(function(t){
     t.classList.add('active'); var name=t.getAttribute('data-tab');
     ['grid','manage','summary','all'].forEach(function(s){document.getElementById('tab-'+s).classList.toggle('hide',s!==name);});
     if(name==='grid')renderGrid();
-    if(name==='manage'){renderWorks();renderStudents();}
+    if(name==='manage'){renderWorks();renderStudents();updateControls();}
     if(name==='summary')renderSummary();
     if(name==='all')renderAll();
   };
@@ -1129,6 +1556,7 @@ function showWsLandingOverlay() {
 function switchWorkspace(name) {
   if(cloudBusy){setStatus('กำลังบันทึก กรุณารอก่อนสลับครู');return;}
   clearTimeout(pushTimer);pendingPush=false;readEpoch++;
+  resetHistory();byId('termFilter').value='*';recoveryItems=[];
   activeWorkspace = name;
   ensureWorkRoster();
   localStorage.setItem(ACTIVE_WS_KEY, name);
@@ -1348,6 +1776,7 @@ function playScanBeep(success) {
 }
 
 function openScannerModal() {
+  if(cur?.archived===true)return;
   if (!cur) { alert('⚠️ กรุณาเลือกหรือสร้างห้อง/วิชาก่อน'); return; }
   if (!unlocked) { promptUnlock(); return; }
 
@@ -1365,7 +1794,7 @@ function openScannerModal() {
   });
 
   wSelect.onchange = function() {
-    var w = cur.works.find(function(item) { return item.id === wSelect.value; });
+    var w = cur.works.find(function(item) { return String(item.id) === wSelect.value; });
     var act = document.getElementById('scanner-action');
     if (w && w.type === 'สอบ') {
       act.value = 'score';
@@ -1475,15 +1904,15 @@ function initCamera(cameraId) {
 }
 
 function setScannerSubmissionMode(mode){
-  var work=cur&&cur.works.find(function(w){return w.id===document.getElementById('scanner-work-select').value;});
-  if(!work||work.type==='สอบ'||['sent','late','miss'].indexOf(mode)<0)return;
+  var work=cur&&cur.works.find(function(w){return String(w.id)===document.getElementById('scanner-work-select').value;});
+  if(!work||work.type==='สอบ'||mode!=='toggle'&&!statusOptions.some(o=>o[0]===mode))return;
   document.getElementById('scanner-action').value=mode;
   toggleScannerScoreInput();
 }
 function toggleScannerScoreInput() {
   var act = document.getElementById('scanner-action').value;
   var wrap = document.getElementById('scanner-score-wrap');
-  var work=cur&&cur.works.find(function(w){return w.id===document.getElementById('scanner-work-select').value;});
+  var work=cur&&cur.works.find(function(w){return String(w.id)===document.getElementById('scanner-work-select').value;});
   var modes=document.getElementById('scanner-submission-modes');
   if(modes)modes.hidden=!!(work&&work.type==='สอบ');
   document.querySelectorAll('[data-scan-mode]').forEach(function(button){button.setAttribute('aria-pressed',String(button.getAttribute('data-scan-mode')===act));});
@@ -1497,7 +1926,7 @@ function toggleScannerScoreInput() {
 }
 
 function handleScannedCode(code) {
-  if(!cur)return;
+  if(!cur||cur.archived===true)return;
   if(!unlocked){promptUnlock();return;}
   if (scanCooldown) return;
   scanCooldown = true;
@@ -1508,17 +1937,17 @@ function handleScannedCode(code) {
   var foundStudent = null;
 
   if (rosterStudent) {
-    foundStudent = cur.students.find(function(s) { return s.no === rosterStudent.no; });
+    foundStudent = cur.students.find(function(s) { return String(s.no) === String(rosterStudent.no); });
   }
 
   if (!foundStudent && /^\d+$/.test(code)) {
     var seatNo = parseInt(code, 10);
-    foundStudent = cur.students.find(function(s) { return s.no === seatNo; });
+    foundStudent = cur.students.find(function(s) { return Number(s.no) === seatNo; });
   }
 
   if (foundStudent) {
     var wId = document.getElementById('scanner-work-select').value;
-    var work = cur.works.find(function(w) { return w.id === wId; });
+    var work = cur.works.find(function(w) { return String(w.id) === wId; });
     var action = document.getElementById('scanner-action').value;
     
     if (!work) return;
@@ -1529,6 +1958,7 @@ function handleScannedCode(code) {
     if (work.type === 'สอบ') {
       var scoreVal = document.getElementById('scanner-score-value').value;
       var score = scoreVal === '' ? '' : Number(scoreVal);
+      if(score!==''&&(!Number.isFinite(score)||score<0||(work.max>0&&score>work.max))){logBox.textContent='ตรวจคะแนนอีกครั้ง';return;}
       setVal(foundStudent.id, work.id, score);
       actionText = 'กรอกคะแนน ' + (score === '' ? 'ว่าง' : score) + ' คะแนน';
     } else {
@@ -1537,8 +1967,8 @@ function handleScannedCode(code) {
       actionText='เช็คว่า '+submissionLabel(newVal);
     }
 
-    renderGrid();
-    save();
+    if(typeof finishChange==='function')finishChange([foundStudent.id],work.id);
+    else save();
 
     logBox.style.background = 'var(--green-l)';
     logBox.style.color = 'var(--green-d)';
@@ -1576,8 +2006,8 @@ function renderScanHistory() {
   var items = scanSessionHistory.slice(0, 5);
   container.innerHTML = items.map(function(item) {
     return '<div style="display: flex; justify-content: space-between; border-bottom: 1px dashed var(--line); padding: 4px 0;">' +
-      '<span>⏱️ <b>' + item.time + '</b> · เลขที่ ' + item.no + ' ' + item.name + '</span>' +
-      '<span style="font-weight: bold; color: var(--green);">' + item.actionText + '</span>' +
+      '<span>⏱️ <b>' + item.time + '</b> · เลขที่ ' + escapeHtml(item.no) + ' ' + escapeHtml(item.name) + '</span>' +
+      '<span style="font-weight: bold; color: var(--green);">' + escapeHtml(item.actionText) + '</span>' +
       '</div>';
   }).join('');
 }
@@ -1601,25 +2031,20 @@ function closeScannerModal() {
 function visibleWorks(){
   if(!cur)return [];
   var chosen=document.getElementById('workFilter').value;
-  return cur.works.filter(function(w){return !chosen||w.id===chosen;});
+  return cur.works.filter(function(w){return !chosen||String(w.id)===chosen;});
 }
 function updateWorkFilter(){
   var el=document.getElementById('workFilter'),previous=el.value;
   el.innerHTML='<option value="">แสดงทุกงาน / ข้อสอบ</option>'+(cur?cur.works.map(function(w){return '<option value="'+escapeHtml(w.id)+'">'+escapeHtml(w.name)+' · '+escapeHtml(w.type)+'</option>';}).join(''):'');
-  if(cur&&cur.works.some(function(w){return w.id===previous;}))el.value=previous;
+  if(cur&&cur.works.some(function(w){return String(w.id)===previous;}))el.value=previous;
 }
 function updateGradeMetrics(){
   var students=cur?cur.students.length:0,works=cur?cur.works.length:0,filled=0,total=0;
   if(cur)cur.works.forEach(function(w){if(w.type==='สอบ')cur.students.forEach(function(s){total++;var v=val(s.id,w.id);if(v!==''&&v!=null)filled++;});});
   document.getElementById('gradeMetrics').innerHTML=[['นักเรียนในห้อง',students,'คน'],['งาน / ข้อสอบ',works,'รายการ'],['กรอกคะแนนแล้ว',filled,'จาก '+total+' ช่อง'],['ห้อง / วิชาทั้งหมด',Object.keys(DB.sets).length,'ชุด']].map(function(m){return '<article><span>'+m[0]+'</span><strong>'+m[1]+'</strong><small>'+m[2]+'</small></article>';}).join('');
 }
-function filterStudentRows(){
-  var search=document.getElementById('studentSearch').value.trim().toLowerCase(),pending=document.getElementById('onlyPending').checked,count=0;
-  document.querySelectorAll('#grid tbody tr[data-student]').forEach(function(row){row.hidden=!row.dataset.search.includes(search)||(pending&&pendingCount(row.dataset.student)===0);if(!row.hidden)count++;});
-  document.getElementById('gridCount').textContent=cur?'แสดง '+count+' / '+cur.students.length+' คน · '+visibleWorks().length+' งาน / ข้อสอบ · สรุปท้ายตารางคิดจากนักเรียนทั้งห้อง':'เลือกห้องเรียนเพื่อเริ่มต้น';
-}
 document.getElementById('studentSearch').addEventListener('input',filterStudentRows);
-document.getElementById('onlyPending').addEventListener('change',filterStudentRows);
+document.getElementById('onlyPending').addEventListener('change',function(){chooseRisk(this.checked?'pending':'all');});
 document.getElementById('workFilter').addEventListener('change',renderGrid);
 document.getElementById('focusGrid').onclick=function(){var focused=document.body.classList.toggle('grade-focus');this.setAttribute('aria-pressed',String(focused));this.textContent=focused?'กลับมุมมองปกติ':'ขยายตาราง';};
 document.getElementById('retrySave').onclick=function(){if(!unlocked){promptUnlock();return;}syncPaused=false;autoSync();};
@@ -1630,11 +2055,6 @@ window.addEventListener('online',autoSync);
 window.addEventListener('focus',function(){if(document.getElementById('wsLandingScreen').classList.contains('hide'))autoSync();});
 document.addEventListener('visibilitychange',function(){if(!document.hidden&&document.getElementById('wsLandingScreen').classList.contains('hide'))autoSync();});
 setInterval(function(){if(!document.hidden&&document.getElementById('wsLandingScreen').classList.contains('hide'))autoSync();},20000);
-document.querySelector('#grid').addEventListener('keydown',function(event){
-  if(event.key!=='Enter'||event.target.type!=='number')return;
-  event.preventDefault();var work=event.target.dataset.w,inputs=Array.from(document.querySelectorAll('#grid input[type="number"]')).filter(function(el){return el.dataset.w===work&&!el.closest('tr').hidden;});var next=inputs[inputs.indexOf(event.target)+1];if(next){next.focus();next.select();}
-});
-
 /* ===== เริ่ม ===== */
 unlocked = (sessionStorage.getItem('hwUnlocked_' + activeWorkspace) === '1');
 showWsLandingOverlay();
